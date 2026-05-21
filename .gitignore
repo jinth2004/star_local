@@ -1,0 +1,6 @@
+.DS_Store
+.vscode/
+*.root
+*.log
+temp_*
+.sl79_gcc485/

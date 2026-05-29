@@ -4,7 +4,7 @@ class StAPToyMaker;
 
 void run_AP_toy(Int_t nEvents = 100000, 
                 const char* inFile = "ana.root", 
-                const char* outFile = "lambda_AP_real_data_plot_neg.root") 
+                const char* outFile = "lambda_AP_real_data_plot_neg_field_test.root") 
 {
     // 1. Load mandatory STAR base libraries
     gSystem->Load("libStarClassLibrary.so");

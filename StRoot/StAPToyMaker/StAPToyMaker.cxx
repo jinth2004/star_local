@@ -9,10 +9,13 @@
 #include "StMessMgr.h"
 #ifdef _VANILLA_ROOT_
 #include "SystemOfUnits.h"
+#include "PhysicalConstants.h"
 #else
 #include "StarClassLibrary/SystemOfUnits.h"
+#include "StarClassLibrary/PhysicalConstants.h"
 #endif
 #include <iostream>
+#include <utility>
 
 ClassImp(StAPToyMaker)
 
@@ -24,12 +27,50 @@ namespace {
 constexpr Double_t kStarSolenoidFullFieldTesla = -0.5;
 constexpr Double_t kStarSolenoidFullFieldkG = kStarSolenoidFullFieldTesla / 0.1; // 5.0 kG  <=>  0.5 T
 constexpr Double_t kDefaultHelixStepCm = 10.0;
+constexpr Double_t kDaughterEvalStepCm = 0.5;
+constexpr Double_t kProtonMassGeV = 0.93827;
+constexpr Double_t kPionMassGeV = 0.13957;
 
 Double_t transverseAngleRad(const TVector3& v1, const TVector3& v2) {
     const TVector3 v1xy(v1.X(), v1.Y(), 0.);
     const TVector3 v2xy(v2.X(), v2.Y(), 0.);
     if (v1xy.Mag2() < 1e-18 || v2xy.Mag2() < 1e-18) return -1.;
     return v1xy.Angle(v2xy);
+}
+
+TVector3 transverseVelocityFromMomentum(const TVector3& p, Double_t massGeV) {
+#ifndef ST_NO_NAMESPACES
+    using namespace units;
+#endif
+    const Double_t e = TMath::Sqrt(p.Mag2() + massGeV * massGeV);
+    const Double_t pT = p.Perp();
+    if (pT < 1e-18) return TVector3(0., 0., 0.);
+
+    const Double_t vT = c_light * pT / e;
+    return TVector3(vT * p.X() / pT, vT * p.Y() / pT, 0.);
+}
+
+TVector3 transverseCentripetalAccel(const StPicoPhysicalHelix& helix,
+                                    Double_t sPath,
+                                    Double_t bTesla,
+                                    Double_t massGeV) {
+    if (helix.bad()) return TVector3(0., 0., 0.);
+
+    const TVector3 mom = helix.momentumAt(sPath, bTesla);
+    const TVector3 vxy = transverseVelocityFromMomentum(mom, massGeV);
+    const Double_t vT2 = vxy.Mag2();
+    if (vT2 < 1e-18) return TVector3(0., 0., 0.);
+
+    const Double_t kappa = helix.curvature();
+    if (kappa < 1e-18) return TVector3(0., 0., 0.);
+
+    const TVector3 pos = helix.at(sPath);
+    const TVector3 center(helix.xcenter(), helix.ycenter(), 0.);
+    const TVector3 posxy(pos.X(), pos.Y(), 0.);
+    const TVector3 toCenter = center - posxy;
+    if (toCenter.Perp() < 1e-9) return TVector3(0., 0., 0.);
+
+    return kappa * vT2 * toCenter.Unit();
 }
 } // namespace
 
@@ -70,6 +111,9 @@ StAPToyMaker::StAPToyMaker(const char *name, const char *inFileName, const char 
       mHelixStepCm(kDefaultHelixStepCm),
       mNProtonParentAngleIncreased(0),
       mNProtonParentAngleDecreased(0),
+      mNDaughterSepConcaveUp(0),
+      mNDaughterSepConcaveDown(0),
+      mNCaseTrendAngleBackup(0),
       mBFieldkG(kStarSolenoidFullFieldkG)
 {
 }
@@ -122,9 +166,9 @@ Int_t StAPToyMaker::Init() {
     mHistRLambdaVsRapidity_small_decayLength = new TH2D("h_r_lambda_verse_rapidity_small_decayLength", "r_{#Lambda} vs Rapidity (Small Decay Length);Rapidity;r_{#Lambda}", 100, -3, 3, 110, -1.1, 1.1);
     mHistRLambdaVsRapidity_big_decayLength = new TH2D("h_r_lambda_verse_rapidity_big_decayLength", "r_{#Lambda} vs Rapidity (Big Decay Length);Rapidity;r_{#Lambda}", 100, -3, 3, 110, -1.1, 1.1);
     mHistRLambdaVsRapiditySailor = new TH2D("h_r_lambda_verse_rapidity_sailor",
-        "r_{#Lambda} vs Rapidity (sailor: angle decreased, p_{T}+DCA cuts);Rapidity;r_{#Lambda}", 100, -3, 3, 110, -1.1, 1.1);
+        "r_{#Lambda} vs Rapidity (sailor: separation concave up, p_{T}+DCA cuts);Rapidity;r_{#Lambda}", 100, -3, 3, 110, -1.1, 1.1);
     mHistRLambdaVsRapidityCowboy = new TH2D("h_r_lambda_verse_rapidity_cowboy",
-        "r_{#Lambda} vs Rapidity (cowboy: angle increased, p_{T}+DCA cuts);Rapidity;r_{#Lambda}", 100, -3, 3, 110, -1.1, 1.1);
+        "r_{#Lambda} vs Rapidity (cowboy: separation concave down, p_{T}+DCA cuts);Rapidity;r_{#Lambda}", 100, -3, 3, 110, -1.1, 1.1);
     mHistDecayLength = new TH1D("h_decay_length", "Lambda Lab Decay Length (L);L (cm);Counts", 200, 0, 100);
     mHistDecayLengthAfterDcaCut = new TH1D("h_decay_length_after_dca_cut",
         "#Lambda Decay Length (daughter DCA > 1 cm to PV);L (cm);Counts", 200, 0, 100);
@@ -132,13 +176,13 @@ Int_t StAPToyMaker::Init() {
     mHistDcaProtonToPV = new TH1D("h_dca_proton_to_pv", "Proton Track DCA to Primary Vertex;DCA (cm);Counts", 300, 0.0, 30.0);
     mHistDcaPionToPV = new TH1D("h_dca_pion_to_pv", "Pion Track DCA to Primary Vertex;DCA (cm);Counts", 300, 0.0, 30.0);
     mHistDcaProtonToPVSailor = new TH1D("h_dca_proton_to_pv_sailor",
-        "Proton DCA to PV (sailor, before daughter p_{T}/DCA cuts);DCA (cm);Counts", 300, 0.0, 30.0);
+        "Proton DCA to PV (sailor: separation concave up, before daughter p_{T}/DCA cuts);DCA (cm);Counts", 300, 0.0, 30.0);
     mHistDcaPionToPVSailor = new TH1D("h_dca_pion_to_pv_sailor",
-        "Pion DCA to PV (sailor, before daughter p_{T}/DCA cuts);DCA (cm);Counts", 300, 0.0, 30.0);
+        "Pion DCA to PV (sailor: separation concave up, before daughter p_{T}/DCA cuts);DCA (cm);Counts", 300, 0.0, 30.0);
     mHistDcaProtonToPVCowboy = new TH1D("h_dca_proton_to_pv_cowboy",
-        "Proton DCA to PV (cowboy, before daughter p_{T}/DCA cuts);DCA (cm);Counts", 300, 0.0, 30.0);
+        "Proton DCA to PV (cowboy: separation concave down, before daughter p_{T}/DCA cuts);DCA (cm);Counts", 300, 0.0, 30.0);
     mHistDcaPionToPVCowboy = new TH1D("h_dca_pion_to_pv_cowboy",
-        "Pion DCA to PV (cowboy, before daughter p_{T}/DCA cuts);DCA (cm);Counts", 300, 0.0, 30.0);
+        "Pion DCA to PV (cowboy: separation concave down, before daughter p_{T}/DCA cuts);DCA (cm);Counts", 300, 0.0, 30.0);
     mHistInvMassLambda = new TH1D("h_invMass_lambda", "Invariant Mass of #Lambda (from daughters);M_{inv} (GeV/c^{2});Counts", 100, 1.0, 1.5);
     mHistPtProton = new TH1D("h_pt_proton_daughter", "Daughter Proton p_{T};p_{T} (GeV/c);Counts", 100, 0.0, 5.0);
     mHistPtPion = new TH1D("h_pt_pion_daughter", "Daughter Pion p_{T};p_{T} (GeV/c);Counts", 100, 0.0, 5.0);
@@ -239,10 +283,15 @@ Int_t StAPToyMaker::Make() {
         parent_lambda.Vect(), mHelixProton, bTesla, mHelixStepCm);
     if (angleTrend == 1) {
         ++mNProtonParentAngleIncreased;
-        mHistDcaProtonToPVCowboy->Fill(dcaProtonToPV);
-        mHistDcaPionToPVCowboy->Fill(dcaPionToPV);
     } else if (angleTrend == 0) {
         ++mNProtonParentAngleDecreased;
+    }
+
+    const Int_t caseTrend = classifyCowboySailorCase(parent_lambda.Vect(), bTesla);
+    if (caseTrend == 1) {
+        mHistDcaProtonToPVCowboy->Fill(dcaProtonToPV);
+        mHistDcaPionToPVCowboy->Fill(dcaPionToPV);
+    } else if (caseTrend == 0) {
         mHistDcaProtonToPVSailor->Fill(dcaProtonToPV);
         mHistDcaPionToPVSailor->Fill(dcaPionToPV);
     }
@@ -276,9 +325,9 @@ Int_t StAPToyMaker::Make() {
             mHistRLambdaVsRapidity_big_decayLength->Fill(lambda_rapidity, r_lambda);
         }
         
-        if (angleTrend == 0) {
+        if (caseTrend == 0) {
             mHistRLambdaVsRapiditySailor->Fill(lambda_rapidity, r_lambda);
-        } else if (angleTrend == 1) {
+        } else if (caseTrend == 1) {
             mHistRLambdaVsRapidityCowboy->Fill(lambda_rapidity, r_lambda);
         }
 
@@ -299,12 +348,16 @@ Int_t StAPToyMaker::Finish() {
     
     double ratio = (mSmallTPCount > 0) ? (mBigTPCount / mSmallTPCount) : 0;
     LOG_INFO << "Ratio TP(>0.8) / TP(0-0.2): " << ratio << endm;
-    LOG_INFO << "--- Proton vs #Lambda transverse angle (helix step = "
+    LOG_INFO << "--- Proton vs #Lambda transverse angle (backup, helix step = "
              << mHelixStepCm << " cm) ---" << endm;
     LOG_INFO << "Pairs with angle increased after step (return 1): "
              << mNProtonParentAngleIncreased << endm;
     LOG_INFO << "Pairs with angle decreased after step (return 0): "
              << mNProtonParentAngleDecreased << endm;
+    LOG_INFO << "--- Daughter separation bending term r·a_rel (primary cowboy/sailor) ---" << endm;
+    LOG_INFO << "r·a_rel > 0 / sailor (return 0): " << mNDaughterSepConcaveUp << endm;
+    LOG_INFO << "r·a_rel < 0 / cowboy (return 1): " << mNDaughterSepConcaveDown << endm;
+    LOG_INFO << "Cases classified by angle backup: " << mNCaseTrendAngleBackup << endm;
 
     if (mOutputFile) {
         mOutputFile->cd();
@@ -394,4 +447,61 @@ Int_t StAPToyMaker::compareProtonParentTransverseAngle(const TVector3& parentMom
 
     if (angleAfterStep > angleInitial) return 1;
     return 0;
+}
+
+Int_t StAPToyMaker::compareDaughterTransverseSeparationConcavity(
+    const StPicoPhysicalHelix& protonHelix,
+    const StPicoPhysicalHelix& pionHelix,
+    Double_t bTesla,
+    Double_t daughterDcaMaxCm) const {
+    const std::pair<Double_t, Double_t> sPair = protonHelix.pathLengths(pionHelix);
+    if (sPair.first == StPicoHelix::NoSolution || sPair.second == StPicoHelix::NoSolution) {
+        return -1;
+    }
+
+    Double_t sProton = sPair.first;
+    Double_t sPion = sPair.second;
+    TVector3 posProton = protonHelix.at(sProton);
+    TVector3 posPion = pionHelix.at(sPion);
+    const Double_t daughterDca = (posProton - posPion).Mag();
+    if (daughterDca > daughterDcaMaxCm) return -1;
+
+    // Evaluate slightly past closest approach so r_xy is non-zero at the decay vertex.
+    sProton += kDaughterEvalStepCm;
+    sPion += kDaughterEvalStepCm;
+    posProton = protonHelix.at(sProton);
+    posPion = pionHelix.at(sPion);
+
+    const TVector3 rxy(posProton.X() - posPion.X(), posProton.Y() - posPion.Y(), 0.);
+    const TVector3 aProton = transverseCentripetalAccel(protonHelix, sProton, bTesla, kProtonMassGeV);
+    const TVector3 aPion = transverseCentripetalAccel(pionHelix, sPion, bTesla, kPionMassGeV);
+    const TVector3 aRel = aProton - aPion;
+
+    // s = |r_xy|^2 has a minimum at decay, so ds/dt ~ 0 and d²s/dt² = 2|v_rel|² + 2 r·a_rel.
+    // The 2|v_rel|² term is always positive there and would label every event as sailor.
+    // Cowboy vs sailor is carried by the relative bending term r·a_rel.
+    const Double_t radialAccel = rxy.Dot(aRel);
+    if (TMath::Abs(radialAccel) < 1e-24) return -1;
+
+    return (radialAccel > 0.) ? 0 : 1;
+}
+
+Int_t StAPToyMaker::classifyCowboySailorCase(const TVector3& parentMom, Double_t bTesla) {
+    const Int_t concavityTrend = compareDaughterTransverseSeparationConcavity(
+        mHelixProton, mHelixPion, bTesla);
+    if (concavityTrend == 0) {
+        ++mNDaughterSepConcaveUp;
+        return 0;
+    }
+    if (concavityTrend == 1) {
+        ++mNDaughterSepConcaveDown;
+        return 1;
+    }
+
+    const Int_t angleTrend = compareProtonParentTransverseAngle(
+        parentMom, mHelixProton, bTesla, mHelixStepCm);
+    if (angleTrend == 0 || angleTrend == 1) {
+        ++mNCaseTrendAngleBackup;
+    }
+    return angleTrend;
 }

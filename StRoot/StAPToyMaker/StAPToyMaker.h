@@ -37,6 +37,13 @@ private:
                                              const StPicoPhysicalHelix& protonHelix,
                                              Double_t bTesla,
                                              Double_t helixStepCm) const;
+    /// Curvature of |#vec r_xy|² at daughter DCA: uses r·a_rel (bending term); 0=sailor, 1=cowboy, -1=undefined.
+    Int_t compareDaughterTransverseSeparationConcavity(const StPicoPhysicalHelix& protonHelix,
+                                                       const StPicoPhysicalHelix& pionHelix,
+                                                       Double_t bTesla,
+                                                       Double_t daughterDcaMaxCm = 0.5) const;
+    /// Primary concavity classifier with angle-based fallback. Same return codes as above.
+    Int_t classifyCowboySailorCase(const TVector3& parentMom, Double_t bTesla);
 
     // I/O handling
     TString mInFileName;
@@ -83,13 +90,16 @@ private:
     Double_t mHelixStepCm;
     Long64_t mNProtonParentAngleIncreased;
     Long64_t mNProtonParentAngleDecreased;
+    Long64_t mNDaughterSepConcaveUp;
+    Long64_t mNDaughterSepConcaveDown;
+    Long64_t mNCaseTrendAngleBackup;
 
     /// STAR TPC solenoid (toy): default = literature nominal 0.5 T (see StPicoTrack::helix / Pico bField kG).
     Double_t mBFieldkG;
     StPicoPhysicalHelix mHelixProton;
     StPicoPhysicalHelix mHelixPion;
 
-    ClassDef(StAPToyMaker, 12)
+    ClassDef(StAPToyMaker, 13)
 };
 
 #endif
